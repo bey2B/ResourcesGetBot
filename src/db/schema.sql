@@ -1,3 +1,4 @@
+
 -- Cua超级助手 Telegram Bot：Cloudflare D1 数据库 Schema
 -- 所有时间字段统一存储 UTC ISO-8601 字符串（例如 2026-08-09T08:30:00.000Z），展示层再转换为本地时间。
 
@@ -93,6 +94,19 @@ CREATE TABLE IF NOT EXISTS broadcasts (
   finished_at   TEXT,
   created_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
   updated_at    TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+);
+
+-- 广播草稿（编辑态）：一条草稿一个管理员，content 为 v2 富内容信封 JSON。
+-- 落库而非放内存，是因为 Workers 的 isolate 会被回收，内存草稿会丢。
+CREATE TABLE IF NOT EXISTS broadcast_drafts (
+  admin_id           INTEGER PRIMARY KEY,
+  state              TEXT NOT NULL DEFAULT 'awaiting_message'
+                     CHECK (state IN ('awaiting_message', 'awaiting_confirm', 'awaiting_schedule', 'awaiting_button')),
+  content            TEXT NOT NULL DEFAULT '',
+  media_group_id     TEXT,                     -- 相册广播的 media_group_id，用于累积同组媒体
+  confirm_message_id INTEGER,                  -- 确认卡片消息 ID，相册追加时改为编辑同一条
+  created_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')),
+  updated_at         TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
 );
 
 CREATE TABLE IF NOT EXISTS ads (
