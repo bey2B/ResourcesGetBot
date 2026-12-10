@@ -9,105 +9,30 @@
  * 4. 陈旧 sending（Worker 被终止）被 Cron 恢复后能继续发。
  */
 import { describe, expect, it } from 'vitest';
-import type { D1Database, D1Result } from '@cloudflare/workers-types';
-import { readFileSync } from 'node:fs';
-import { DatabaseSync } from 'node:sqlite';
+import type { D1Database } from '@cloudflare/workers-types';
+import { createDb, seedUsers } from './helpers/d1';
 import {
   buildBroadcastReport,
   executeBroadcast,
+  serializeBroadcastAlbum,
   serializeBroadcastText,
+  type BroadcastContent,
   type BroadcastDeliverer,
 } from '../src/handlers/broadcast';
+import {
+  BROADCAST_DRAFT_TTL_MS,
+  clearBroadcastDraft,
+  compareAndSwapDraftContent,
+  getBroadcastDraft,
+  saveBroadcastDraft,
+  updatePendingBroadcastContent,
+} from '../src/db/broadcast-draft';
 import { createBroadcast, getBroadcast, updateBroadcastStatus } from '../src/db/queries';
 import { getBroadcastCursor } from '../src/db/broadcast-batch';
 import { runBroadcastCron } from '../src/cron';
 
-interface SqliteHandle {
-  exec(sql: string): void;
-  prepare(sql: string): SqliteStatement;
-}
-
-interface SqliteStatement {
-  all(...params: unknown[]): Record<string, unknown>[];
-  get(...params: unknown[]): Record<string, unknown> | undefined;
-  run(...params: unknown[]): { changes: number | bigint; lastInsertRowid: number | bigint };
-}
-
-function makeMeta(changes = 0, lastRowId = 0): D1Result<unknown>['meta'] {
-  return {
-    changes,
-    last_row_id: lastRowId,
-    duration: 0,
-    rows_read: 0,
-    rows_written: changes,
-    size_after: 0,
-    changed_db: false,
-  };
-}
-
-/** 极简 D1 适配器：把 D1 的 prepare/bind/first/all/run 映射到 node:sqlite。 */
-class SqliteD1Statement {
-  private values: unknown[] = [];
-
-  constructor(
-    private readonly db: SqliteHandle,
-    private readonly sql: string,
-  ) {}
-
-  bind(...values: unknown[]): this {
-    this.values = values;
-    return this;
-  }
-
-  private compile(): SqliteStatement {
-    return this.db.prepare(this.sql);
-  }
-
-  async first<T>(): Promise<T | null> {
-    const row = this.compile().get(...this.values);
-    return (row ?? null) as T | null;
-  }
-
-  async all<T>(): Promise<D1Result<T>> {
-    const rows = this.compile().all(...this.values);
-    return { results: rows as T[], success: true, meta: makeMeta(rows.length) };
-  }
-
-  async run<T>(): Promise<D1Result<T>> {
-    const info = this.compile().run(...this.values);
-    return {
-      results: [],
-      success: true,
-      meta: makeMeta(Number(info.changes), Number(info.lastInsertRowid)),
-    };
-  }
-}
-
-class SqliteD1 {
-  constructor(private readonly db: SqliteHandle) {}
-
-  prepare(sql: string): SqliteD1Statement {
-    return new SqliteD1Statement(this.db, sql);
-  }
-}
-
-function createDb(): { d1: D1Database; raw: SqliteHandle } {
-  const raw = new DatabaseSync(':memory:') as unknown as SqliteHandle;
-  raw.exec(readFileSync(new URL('../src/db/schema.sql', import.meta.url), 'utf8'));
-  return { d1: new SqliteD1(raw) as unknown as D1Database, raw };
-}
-
-function seedUsers(raw: SqliteHandle, ids: number[], banned: number[] = []): void {
-  const insert = raw.prepare(
-    'INSERT INTO users (user_id, username, points, is_banned) VALUES (?, ?, 0, ?)',
-  );
-  for (const id of ids) {
-    insert.run(id, `u${id}`, banned.includes(id) ? 1 : 0);
-  }
-}
-
 /**
- * 记录实际收到消息的用户，用来断言「谁收到了、谁不该收到」。
+ * 记录实际收到消息的用户，用来断言「谁收到了、谁不应该收到」。
  * blocked：模拟用户拉黑 Bot（永久性错误 → 计入跳过）；
  * broken：模拟网络/接口临时错误（重试耗尽 → 计入失败）。
  */
@@ -125,11 +50,24 @@ function makeDeliverer(
     sent.push(chatId);
   };
   return {
-    sendText: async (chatId) => {
+    send: async (chatId) => {
       record(chatId);
     },
-    sendMedia: async (chatId) => {
-      record(chatId);
+  };
+}
+
+/** 记录投递内容原文，用来断言格式（entities）与按钮是否原样送达。 */
+function makeCapturingDeliverer(): {
+  received: Array<{ chatId: number; content: BroadcastContent }>;
+  deliverer: BroadcastDeliverer;
+} {
+  const received: Array<{ chatId: number; content: BroadcastContent }> = [];
+  return {
+    received,
+    deliverer: {
+      async send(chatId, content) {
+        received.push({ chatId, content });
+      },
     },
   };
 }
@@ -317,5 +255,190 @@ describe('buildBroadcastReport', () => {
     });
     expect(text).toContain('执行完成');
     expect(text).not.toContain('剩余：');
+  });
+});
+
+describe('广播富内容投递', () => {
+  it('文本的 entities 与按钮原样送达 deliverer', async () => {
+    const { d1, raw } = createDb();
+    seedUsers(raw, [1, 2]);
+    const entities = [
+      { type: 'bold' as const, offset: 0, length: 2 },
+      { type: 'text_link' as const, offset: 3, length: 2, url: 'https://example.com' },
+    ];
+    const buttons = [{ text: '立即查看', url: 'https://example.com' }];
+    const row = await createBroadcast(d1, {
+      content: serializeBroadcastText('你好呀世界', entities, buttons),
+      type: 'now',
+      scheduledAt: new Date().toISOString(),
+      createdBy: 1,
+    });
+    const { received, deliverer } = makeCapturingDeliverer();
+    await executeBroadcast(d1, (await getBroadcast(d1, row.id))!, deliverer, NO_DELAY);
+
+    expect(received).toHaveLength(2);
+    const content = received[0].content;
+    if (content.kind !== 'text') {
+      throw new Error('文本广播应投递 text 内容');
+    }
+    expect(content.text).toBe('你好呀世界');
+    expect(content.entities).toEqual(entities);
+    expect(content.buttons).toEqual(buttons);
+  });
+
+  it('超过 4096 字的文本按上限截断，实体不会越界', async () => {
+    const { d1, raw } = createDb();
+    seedUsers(raw, [1]);
+    const longText = 'a'.repeat(5000);
+    const entities = [
+      { type: 'bold' as const, offset: 0, length: 3 },
+      { type: 'italic' as const, offset: 4990, length: 10 },
+    ];
+    const row = await createBroadcast(d1, {
+      content: serializeBroadcastText(longText, entities),
+      type: 'now',
+      scheduledAt: new Date().toISOString(),
+      createdBy: 1,
+    });
+    const { received, deliverer } = makeCapturingDeliverer();
+    await executeBroadcast(d1, (await getBroadcast(d1, row.id))!, deliverer, NO_DELAY);
+
+    const content = received[0].content;
+    if (content.kind !== 'text') {
+      throw new Error('文本广播应投递 text 内容');
+    }
+    expect(content.text.length).toBe(4096);
+    expect(content.text.endsWith('…')).toBe(true);
+    // 开头的加粗保留，被截掉的斜体不再出现
+    expect(content.entities).toEqual([{ type: 'bold', offset: 0, length: 3 }]);
+    for (const entity of content.entities) {
+      expect(entity.offset + entity.length).toBeLessThanOrEqual(content.text.length);
+    }
+  });
+
+  it('相册广播保留全部媒体，不会被拆成只有最后一张', async () => {
+    const { d1, raw } = createDb();
+    seedUsers(raw, [1]);
+    const medias = [
+      { kind: 'photo' as const, fileId: 'p1', caption: '合集' },
+      { kind: 'photo' as const, fileId: 'p2' },
+      { kind: 'photo' as const, fileId: 'p3' },
+      { kind: 'document' as const, fileId: 'd1' },
+    ];
+    const row = await createBroadcast(d1, {
+      content: serializeBroadcastAlbum(medias),
+      type: 'now',
+      scheduledAt: new Date().toISOString(),
+      createdBy: 1,
+    });
+    const { received, deliverer } = makeCapturingDeliverer();
+    await executeBroadcast(d1, (await getBroadcast(d1, row.id))!, deliverer, NO_DELAY);
+
+    const content = received[0].content;
+    if (content.kind !== 'album') {
+      throw new Error('相册广播应投递 album 内容');
+    }
+    expect(content.medias.map((item) => item.fileId)).toEqual(['p1', 'p2', 'p3', 'd1']);
+    expect(content.medias[0].caption).toBe('合集');
+  });
+
+  it('空内容广播直接标记失败，不给任何用户发消息', async () => {
+    const { d1, raw } = createDb();
+    seedUsers(raw, [1, 2]);
+    const row = await createBroadcast(d1, {
+      content: serializeBroadcastText('   '),
+      type: 'now',
+      scheduledAt: new Date().toISOString(),
+      createdBy: 1,
+    });
+    const { received, deliverer } = makeCapturingDeliverer();
+    const report = await executeBroadcast(
+      d1,
+      (await getBroadcast(d1, row.id))!,
+      deliverer,
+      NO_DELAY,
+    );
+
+    expect(received).toHaveLength(0);
+    expect(report.status).toBe('failed');
+    expect(report.finished).toBe(true);
+    expect((await getBroadcast(d1, row.id))!.status).toBe('failed');
+  });
+});
+
+describe('广播草稿持久化', () => {
+  it('保存后可读回，清除后为空', async () => {
+    const { d1 } = createDb();
+    await saveBroadcastDraft(d1, {
+      adminId: 42,
+      state: 'awaiting_confirm',
+      content: serializeBroadcastText('草稿内容'),
+      mediaGroupId: 'g-1',
+      confirmMessageId: 777,
+    });
+
+    const draft = await getBroadcastDraft(d1, 42);
+    expect(draft).not.toBeNull();
+    expect(draft!.state).toBe('awaiting_confirm');
+    expect(draft!.media_group_id).toBe('g-1');
+    expect(draft!.confirm_message_id).toBe(777);
+
+    const removed = await clearBroadcastDraft(d1, 42);
+    expect(removed).toBe(true);
+    expect(await getBroadcastDraft(d1, 42)).toBeNull();
+  });
+
+  it('超过 TTL 的草稿视为不存在并顺手删除', async () => {
+    const { d1 } = createDb();
+    const savedAt = new Date('2026-11-01T00:00:00.000Z');
+    await saveBroadcastDraft(
+      d1,
+      { adminId: 7, state: 'awaiting_confirm', content: serializeBroadcastText('旧草稿') },
+      savedAt,
+    );
+
+    expect(await getBroadcastDraft(d1, 7, savedAt.getTime() + 1000)).not.toBeNull();
+    const expired = savedAt.getTime() + BROADCAST_DRAFT_TTL_MS + 1000;
+    expect(await getBroadcastDraft(d1, 7, expired)).toBeNull();
+    expect(await getBroadcastDraft(d1, 7, savedAt.getTime() + 1000)).toBeNull();
+  });
+});
+
+describe('相册累积与待发内容更新的并发保护', () => {
+  it('CAS 只放行第一次写入，后到的并发写入被拒绝', async () => {
+    const { d1 } = createDb();
+    await saveBroadcastDraft(d1, { adminId: 1, state: 'awaiting_confirm', content: 'A' });
+
+    const first = await compareAndSwapDraftContent(d1, {
+      adminId: 1,
+      expectedContent: 'A',
+      content: 'B',
+      state: 'awaiting_confirm',
+    });
+    const second = await compareAndSwapDraftContent(d1, {
+      adminId: 1,
+      expectedContent: 'A',
+      content: 'C',
+      state: 'awaiting_confirm',
+    });
+
+    expect(first).toBe(true);
+    expect(second).toBe(false);
+    expect((await getBroadcastDraft(d1, 1))!.content).toBe('B');
+  });
+
+  it('只有待发送/已定时的广播允许改内容', async () => {
+    const { d1 } = createDb();
+    const id = await createNowBroadcast(d1);
+    const content: BroadcastContent = {
+      kind: 'text',
+      text: '改过',
+      entities: [],
+      buttons: [{ text: '打开', url: 'https://example.com' }],
+    };
+
+    expect(await updatePendingBroadcastContent(d1, id, content)).toBe(true);
+    await updateBroadcastStatus(d1, id, 'sent');
+    expect(await updatePendingBroadcastContent(d1, id, content)).toBe(false);
   });
 });
