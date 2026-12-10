@@ -10,7 +10,7 @@ import { registerAdminHandlers } from './handlers/admin';
 import {
   registerBroadcastConfirmationHandlers,
   registerBroadcastHandlers,
-} from './handlers/broadcast';
+} from './handlers/broadcast-admin';
 import { registerGroupHandlers } from './handlers/group';
 import { registerPointsHandlers } from './handlers/points';
 import { registerPurchasesHandlers } from './handlers/purchases';
