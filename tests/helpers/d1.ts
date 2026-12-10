@@ -1,4 +1,3 @@
-
 /**
  * 测试用 D1 适配器：用 Node 22 内置的 node:sqlite 建内存库，加载仓库里真实的
  * src/db/schema.sql，让 queries / broadcast 直接跑真 SQL。
