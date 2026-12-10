@@ -73,3 +73,19 @@
 - 261108 1745 重构后重跑：tsc 0 错误，vitest 7 文件 31/31 通过
 - 261108 1805 推送 beta 完成，逐文件 blob SHA 与本地逐字节一致
 - 261108 1805 部署待办：① 生产库执行 migrations/0001_broadcast_batching.sql；② wrangler.toml 补 * * * * * 触发器；③ 决定 #10/#11/#12 是否补发（不补发则先置 cancelled）
+
+## 广播富内容（格式 / 按钮 / 相册）（261210）
+
+- 261210 2015 核对现状：转发文本取 `msg.text`、`/bc` 取 `ctx.match`、媒体取 `msg.caption`，三处都是纯字符串；全项目 `entities` 0 命中，`BroadcastDeliverer` 只有 sendText/sendMedia 两个无选项方法 → 格式与按钮此前完全不存在
+- 261210 2015 额外发现既有缺陷：转发相册被拆成逐条消息，每条都新发一张确认卡，草稿被最后一张覆盖，实际只广播 1 张
+- 261210 2020 新增 `src/handlers/broadcast-content.ts`：内容模型 + entities 清洗/切片/截断 + 按钮校验 + 相册分组（纯函数，可单测）
+- 261210 2024 新增 `src/db/broadcast-draft.ts` + `broadcast_drafts` 表 + `migrations/0002_broadcast_rich_content.sql`：草稿从内存搬进 D1
+- 261210 2028 重写 `src/handlers/broadcast.ts` 为执行引擎：单一 `send(chatId, content)` 投递接口，文本带 entities 不设 parse_mode，媒体带 caption_entities 与 reply_markup，相册分组走 sendMediaGroup 并逐条回退
+- 261210 2032 新增 `src/handlers/broadcast-admin.ts`：命令、二次确认、按钮编辑器、相册累积；相册累积用 CAS + fileId 去重，抗并发丢图与 webhook 重推
+- 261210 2036 新增 `/bc_btn <ID> 文字 | 链接`（append）与 `/bc_btn <ID> clear`，只允许改 pending/scheduled 广播
+- 261210 2038 测试：新增 `tests/broadcast-content.test.ts` 31 例，`tests/broadcast.test.ts` 扩到 15 例（含 entities 原样投递、4096 截断、相册不被拆单、空内容失败、草稿 TTL、CAS 并发、只改待发广播）
+- 261210 2039 验证：`npx tsc --noEmit` 0 错误；`npx vitest run` 8 文件 70/70 通过
+- 261210 2115 端到端补测 `tests/broadcast-flow.test.ts`：真实 `createBot` + `bot.api.config.use` 拦截 Telegram，5 例覆盖 `/bc`→配按钮→立即发送、相册累积整组发出、相册配置按钮被明确拒绝、非管理员被挡、转发文档可作广播内容
+- 261210 2115 修缺陷一：两处 `bot.on('message:media')` 实际只匹配 photo/live_photo/video（grammY 的 `media` 快捷组仅此三类），转发文档/音频/语音/动图/视频消息/贴纸在草稿态会被漏掉并掉进资源入库分支。改为显式 8 类过滤器 `BROADCAST_MEDIA_FILTERS`
+- 261210 2115 修缺陷二：草稿存在时通用文本处理器会把 `/bc_cancel`、`/bc_btn`、`/bc_list` 当成新正文吞掉。新增 `isBotCommandMessage`（bot_command 实体 offset=0），命令消息一律 `next()` 交给命令处理器
+- 261210 2118 验证：`npx tsc --noEmit` 0 错误；`npx vitest run` 9 文件 77/77 通过；esbuild bundle 366.8kb 成功
